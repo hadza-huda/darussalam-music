@@ -1,19 +1,23 @@
 
-const CACHE_NAME = "darussalam-music-v4";
+const CACHE_NAME = "darussalam-music-v5";
 
-const FILES = [
+const CORE_FILES = [
   "./",
   "./index.html",
-  "./app.js",
-  "./manifest.json",
-  "./icons/icon-192.png",
-  "./icons/icon-512.png"
+  "./manifest.json"
 ];
 
 self.addEventListener("install", event => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(FILES))
+    caches.open(CACHE_NAME).then(async cache => {
+      for (const file of CORE_FILES) {
+        try {
+          await cache.add(file);
+        } catch (error) {
+          console.warn("Cache dilewati:", file);
+        }
+      }
+    })
   );
   self.skipWaiting();
 });
@@ -23,8 +27,10 @@ self.addEventListener("activate", event => {
     caches.keys().then(keys =>
       Promise.all(
         keys
-          .filter(key => key.startsWith("darussalam-music-") &&
-                         key !== CACHE_NAME)
+          .filter(key =>
+            key.startsWith("darussalam-music-") &&
+            key !== CACHE_NAME
+          )
           .map(key => caches.delete(key))
       )
     )
@@ -34,37 +40,25 @@ self.addEventListener("activate", event => {
 
 self.addEventListener("fetch", event => {
   const request = event.request;
-  const url = new URL(request.url);
 
   if (
     request.method !== "GET" ||
-    url.origin !== self.location.origin
+    new URL(request.url).origin !== self.location.origin
   ) return;
 
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request).then(response => {
-        const copy = response.clone();
-        caches.open(CACHE_NAME)
-          .then(cache => cache.put("./index.html", copy));
-        return response;
-      }).catch(() =>
-        caches.match("./index.html")
-      )
+      fetch(request).catch(async () => {
+        return await caches.match(request) ||
+          await caches.match("./index.html");
+      })
     );
     return;
   }
 
   event.respondWith(
     caches.match(request).then(cached => {
-      return cached || fetch(request).then(response => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME)
-            .then(cache => cache.put(request, copy));
-        }
-        return response;
-      });
+      return cached || fetch(request);
     })
   );
 });
