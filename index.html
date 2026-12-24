@@ -56,6 +56,15 @@ button,input{font:inherit}button{cursor:pointer;border:0;color:inherit;backgroun
 }
 </style>
 </head>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", {
+      scope: "./"
+    });
+  });
+}
+</script>
 <body>
 <main class="app">
 <header class="top"><div class="logo">♫</div><div><h1>DARUSSALAM MUSIC</h1><div class="sub">Pemutar musik pribadi</div></div><div class="pill">PWA PLAYER</div></header>
