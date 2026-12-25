@@ -973,3 +973,60 @@ if (
       .catch(console.error);
   });
 }
+
+// =====================================
+// FITUR TAMBAHAN REDESIGN
+// =====================================
+
+// Tombol STOP
+document.getElementById("stop")?.addEventListener("click", () => {
+  const audio = document.getElementById("audio");
+  if (!audio) return;
+
+  audio.pause();
+  audio.currentTime = 0;
+
+  const seek = document.getElementById("seek");
+  const elapsed = document.getElementById("elapsed");
+  const play = document.getElementById("play");
+
+  if (seek) seek.value = 0;
+  if (elapsed) elapsed.textContent = "00:00";
+  if (play) play.textContent = "▶";
+
+  audio.dispatchEvent(new Event("timeupdate"));
+});
+
+// Tombol tampil/sembunyikan playlist
+document.getElementById("playlistToggle")?.addEventListener("click", () => {
+  const panel = document.getElementById("playlistPanel");
+  const button = document.getElementById("playlistToggle");
+
+  if (!panel) return;
+
+  panel.classList.toggle("hidden");
+
+  if (panel.classList.contains("hidden")) {
+    button.textContent = "🎶 Tampilkan Playlist";
+  } else {
+    button.textContent = "🎶 Sembunyikan Playlist";
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+});
+
+// Tombol SCAN AUDIO
+document.getElementById("scanAudio")?.addEventListener("click", () => {
+  if (typeof startAndroidScan === "function") {
+    startAndroidScan();
+    return;
+  }
+
+  const bridge = window.AndroidAudio || window.AndroidAudioBridge;
+
+  if (bridge && typeof bridge.scanAudio === "function") {
+    bridge.scanAudio();
+  } else {
+    alert("Fitur Scan Audio hanya tersedia di aplikasi Android.");
+  }
+});
+
