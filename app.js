@@ -1,3 +1,4 @@
+
 /* =====================================================
    DARUSSALAM MUSIC
    Pemutar musik lokal + scan otomatis Android
@@ -18,7 +19,9 @@ let speedIndex = 0;
 const speeds = [1, 1.25, 1.5, 0.75];
 
 let objectUrl = null;
+let coverUrl = null;
 let db = null;
+
 let audioCtx = null;
 let source = null;
 let filters = [];
@@ -27,540 +30,393 @@ let eqEnabled = true;
 const DB_NAME = "darussalam-music-db";
 const STORE = "tracks";
 
-/* =========================
-   NOTIFIKASI
-   ========================= */
+const EQ_FREQUENCIES = [60, 230, 910, 3600, 14000];
 
-function toast(msg) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.style.display = "block";
-
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => {
-    t.style.display = "none";
-  }, 2800);
-}
-
-/* =========================
-   INDEXED DB
-   ========================= */
+/* =====================================================
+   DATABASE
+   ===================================================== */
 
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const request = indexedDB.open(DB_NAME, 1);
 
-    req.onupgradeneeded = () => {
-      const d = req.result;
+    request.onupgradeneeded = event => {
+      const database = event.target.result;
 
-      if (!d.objectStoreNames.contains(STORE)) {
-        const s = d.createObjectStore(STORE, {
+      if (!database.objectStoreNames.contains(STORE)) {
+        database.createObjectStore(STORE, {
           keyPath: "id",
           autoIncrement: true
         });
-
-        s.createIndex("name", "name");
       }
     };
 
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    request.onsuccess = () => {
+      db = request.result;
+      resolve(db);
+    };
+
+    request.onerror = () => reject(request.error);
   });
 }
 
-function store(mode, fn) {
+function store(mode = "readonly") {
+  return db.transaction(STORE, mode).objectStore(STORE);
+}
+
+function getAll() {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, mode);
-    const s = tx.objectStore(STORE);
+    const request = store().getAll();
 
-    let result;
-
-    fn(s, value => {
-      result = value;
-    });
-
-    tx.oncomplete = () => resolve(result);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    request.onsuccess = () => resolve(request.result || []);
+    request.onerror = () => reject(request.error);
   });
 }
 
-async function getAll() {
-  return store("readonly", (s, set) => {
-    const r = s.getAll();
-    r.onsuccess = () => set(r.result);
+function saveTrack(track) {
+  return new Promise((resolve, reject) => {
+    const request = store("readwrite").add(track);
+
+    request.onsuccess = () => {
+      track.id = request.result;
+      resolve(track);
+    };
+
+    request.onerror = () => reject(request.error);
   });
 }
 
-async function saveTrack(file) {
-  const rec = {
-    name: file.name.replace(/\.[^.]+$/, ""),
-    filename: file.name,
-    type: file.type || "audio/mpeg",
-    blob: file,
-    cover: null,
-    added: Date.now()
-  };
+function updateRecord(track) {
+  return new Promise((resolve, reject) => {
+    const request = store("readwrite").put(track);
 
-  await store("readwrite", s => s.add(rec));
+    request.onsuccess = () => resolve(track);
+    request.onerror = () => reject(request.error);
+  });
 }
 
-async function updateRecord(rec) {
-  await store("readwrite", s => s.put(rec));
+function clearDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = store("readwrite").clear();
+
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
 }
 
-/* =========================
-   PENGGABUNG KOLEKSI
-   ========================= */
+/* =====================================================
+   NOTIFIKASI
+   ===================================================== */
 
-function isAndroidTrack(t) {
-  return !!(t && t.androidUri && t.streamUrl);
+let toastTimer;
+
+function toast(message) {
+  const el = $("toast");
+
+  if (!el) return;
+
+  el.textContent = message;
+  el.classList.add("show");
+
+  clearTimeout(toastTimer);
+
+  toastTimer = setTimeout(() => {
+    el.classList.remove("show");
+  }, 2500);
 }
 
-function trackKey(t) {
-  if (isAndroidTrack(t)) {
-    return "android:" + t.androidUri;
+/* =====================================================
+   DATA LAGU
+   ===================================================== */
+
+function isAndroidTrack(track) {
+  return Boolean(track && track.androidUri && track.streamUrl);
+}
+
+function trackKey(track) {
+  if (!track) return "";
+
+  if (isAndroidTrack(track)) {
+    return "android:" + track.androidUri;
   }
 
-  return "local:" + t.id;
+  return "local:" + track.id;
 }
 
 function mergeTracks() {
-  const previousKey =
-    current >= 0 && tracks[current]
-      ? trackKey(tracks[current])
-      : null;
+  const previousKey = current >= 0 && tracks[current]
+    ? trackKey(tracks[current])
+    : "";
 
-  const uniqueAndroid = new Map();
+  const uniqueAndroid = [];
+  const seenUris = new Set();
 
-  androidTracks.forEach(t => {
-    if (t.androidUri && t.streamUrl) {
-      uniqueAndroid.set(t.androidUri, t);
-    }
+  androidTracks.forEach(track => {
+    const uri = track.androidUri || track.uri;
+
+    if (!uri || seenUris.has(uri)) return;
+
+    seenUris.add(uri);
+    uniqueAndroid.push(track);
   });
 
-  androidTracks = Array.from(uniqueAndroid.values());
+  androidTracks = uniqueAndroid;
 
+  // Lagu manual dan lagu hasil scan tetap ditampilkan.
+  // Tidak menghapus duplikat antara kedua sumber tersebut.
   tracks = [...savedTracks, ...androidTracks];
 
-  current = previousKey
-    ? tracks.findIndex(t => trackKey(t) === previousKey)
-    : -1;
+  if (previousKey) {
+    current = tracks.findIndex(track => trackKey(track) === previousKey);
+  }
+
+  if (current < 0 && tracks.length) current = 0;
 
   render();
 }
 
-/* =========================
-   HASIL SCAN ANDROID
-   ========================= */
+/* =====================================================
+   ANDROID AUDIO SCAN CALLBACK
+   ===================================================== */
 
 window.onAndroidAudioScan = function(result) {
   try {
-    let data = result;
+    let items = result;
 
     if (typeof result === "string") {
-      data = JSON.parse(result);
+      items = JSON.parse(result);
     }
 
-    if (!Array.isArray(data)) {
-      console.warn("Hasil scan bukan array:", data);
-      toast("Data pemindaian audio tidak valid");
-      return;
+    if (!Array.isArray(items)) {
+      items = items && Array.isArray(items.tracks)
+        ? items.tracks
+        : [];
     }
 
-    const found = [];
+    androidTracks = items.map((item, index) => {
+      const uri = item.androidUri || item.uri || item.contentUri || "";
 
-    data.forEach(item => {
-      const uri = item.uri || item.androidUri;
-      const stream = item.streamUrl;
-
-      if (!uri || !stream) return;
-
-      found.push({
-        id: "android:" + uri,
+      return {
         androidUri: uri,
-        streamUrl: stream,
-
-        name:
-          item.title ||
-          item.filename ||
-          "Tanpa judul",
-
-        filename:
-          item.filename ||
-          item.title ||
-          "Audio Android",
-
-        artist:
-          item.artist &&
-          item.artist !== "<unknown>"
-            ? item.artist
-            : "Artis tidak diketahui",
-
-        album:
-          item.album &&
-          item.album !== "<unknown>"
-            ? item.album
-            : "Album tidak diketahui",
-
+        streamUrl: item.streamUrl || item.url || uri,
+        title: item.title || item.name || item.filename ||
+          ("Audio " + (index + 1)),
+        artist: item.artist || "Unknown Artist",
+        album: item.album || "",
         duration: Number(item.duration) || 0,
-        type: "audio/android",
-        cover: null
-      });
-    });
+        type: "android"
+      };
+    }).filter(track => track.streamUrl);
 
-    androidTracks = found;
     mergeTracks();
 
-    toast(
-      androidTracks.length +
-      " lagu ditemukan dari penyimpanan perangkat"
-    );
-
-    console.log(
-      "Scan Android berhasil:",
-      androidTracks.length,
-      "lagu"
-    );
-
+    toast("Scan selesai: " + androidTracks.length + " audio ditemukan.");
   } catch (error) {
-    console.error("Kesalahan membaca hasil scan:", error);
-    toast("Gagal membaca hasil pemindaian lagu");
+    console.error("Gagal membaca hasil scan:", error);
+    toast("Hasil scan audio tidak dapat dibaca.");
   }
 };
 
 window.onAndroidAudioPermissionDenied = function() {
-  toast("Izin akses musik belum diberikan");
+  toast("Izin akses audio belum diberikan.");
 };
 
-/* =========================
+/* =====================================================
    FORMAT WAKTU
-   ========================= */
+   ===================================================== */
 
-function fmt(n) {
-  if (!Number.isFinite(n)) return "00:00";
+function fmt(seconds) {
+  seconds = Number(seconds);
 
-  return (
-    String(Math.floor(n / 60)).padStart(2, "0") +
-    ":" +
-    String(Math.floor(n % 60)).padStart(2, "0")
-  );
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    seconds = 0;
+  }
+
+  const minutes = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+
+  return String(minutes).padStart(2, "0") + ":" +
+    String(secs).padStart(2, "0");
 }
 
-/* =========================
-   PEMUTAR AUDIO
-   ========================= */
+/* =====================================================
+   COVER / GAMBAR
+   ===================================================== */
+
+function defaultCover() {
+  return "data:image/svg+xml;charset=UTF-8," +
+    encodeURIComponent(`
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+        <defs>
+          <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#173d35"/>
+            <stop offset="1" stop-color="#071c19"/>
+          </linearGradient>
+        </defs>
+        <rect width="400" height="400" rx="30" fill="url(#g)"/>
+        <text x="200" y="245" font-size="150" text-anchor="middle"
+          fill="#e8c878">♫</text>
+        <text x="200" y="320" font-size="27" text-anchor="middle"
+          fill="#ffffff" font-family="Arial">DARUSSALAM</text>
+      </svg>
+    `);
+}
+
+function setArt(blob) {
+  const art = $("art");
+
+  if (!art) return;
+
+  if (coverUrl) {
+    URL.revokeObjectURL(coverUrl);
+    coverUrl = null;
+  }
+
+  if (blob instanceof Blob) {
+    coverUrl = URL.createObjectURL(blob);
+    art.src = coverUrl;
+  } else {
+    art.src = defaultCover();
+  }
+}
+
+/* =====================================================
+   PEMUTARAN AUDIO
+   ===================================================== */
+
+function releaseAudioUrl() {
+  if (objectUrl) {
+    URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+  }
+}
 
 function stopAudio() {
+  if (!audio) return;
+
   audio.pause();
   audio.removeAttribute("src");
   audio.load();
 
-  if (objectUrl) {
-    URL.revokeObjectURL(objectUrl);
-    objectUrl = null;
-  }
+  releaseAudioUrl();
 
-  $("title").textContent = "Belum ada lagu";
-  $("artist").textContent = "Pilih musik dari perangkat";
-  $("art").textContent = "♫";
+  if ($("title")) $("title").textContent = "Belum ada lagu";
+  if ($("artist")) $("artist").textContent = "Pilih lagu untuk memulai";
+  if ($("seek")) $("seek").value = 0;
+  if ($("elapsed")) $("elapsed").textContent = "00:00";
+  if ($("total")) $("total").textContent = "00:00";
+  if ($("play")) $("play").textContent = "▶";
 
-  $("seek").value = 0;
-  $("elapsed").textContent = "00:00";
-  $("total").textContent = "00:00";
-  $("play").textContent = "▶";
-
-  if ("mediaSession" in navigator) {
-    navigator.mediaSession.metadata = null;
-  }
+  setArt(null);
+  updateMediaSession(null);
 }
 
-function makeUrl(blob) {
-  if (objectUrl) {
-    URL.revokeObjectURL(objectUrl);
+function loadTrack(index, autoplay = false) {
+  if (!tracks.length || index < 0 || index >= tracks.length) {
+    return;
   }
 
-  objectUrl = URL.createObjectURL(blob);
-  return objectUrl;
-}
+  current = index;
 
-async function loadTrack(i, autoplay = false) {
-  if (i < 0 || i >= tracks.length) return;
-
-  current = i;
-
-  const t = tracks[i];
+  const track = tracks[index];
 
   audio.pause();
+  releaseAudioUrl();
 
-  if (objectUrl) {
-    URL.revokeObjectURL(objectUrl);
-    objectUrl = null;
-  }
-
-  try {
-    if (isAndroidTrack(t)) {
-      // Lagu hasil scan memakai URL streaming Android.
-      audio.src = t.streamUrl;
-    } else {
-      // Lagu manual tetap memakai Blob IndexedDB.
-      if (!t.blob) {
-        toast("File lagu tidak ditemukan");
-        return;
-      }
-
-      audio.src = makeUrl(t.blob);
-    }
-
-    audio.load();
-
-    $("title").textContent = t.name || "Tanpa judul";
-
-    $("artist").textContent = isAndroidTrack(t)
-      ? (t.artist || "Artis tidak diketahui") +
-        " • " +
-        (t.album || "Album tidak diketahui")
-      : (t.filename || "Musik lokal");
-
-    setArt(t.cover);
-
-    $("elapsed").textContent = "00:00";
-
-    $("total").textContent =
-      t.duration > 0
-        ? fmt(t.duration / 1000)
-        : "00:00";
-
-    render();
-    setMedia();
-
-    if (autoplay) {
-      try {
-        await audio.play();
-      } catch (error) {
-        console.error("Gagal memutar lagu:", error);
-
-        toast(
-          "Belum dapat memutar lagu. Periksa koneksi pemutar atau coba lagi."
-        );
-      }
-    }
-
-  } catch (error) {
-    console.error(error);
-    toast("Terjadi kesalahan saat membuka lagu");
-  }
-}
-
-/* =========================
-   SAMPUL LAGU
-   ========================= */
-
-function setArt(blob) {
-  $("art").replaceChildren();
-
-  if (blob) {
-    const img = document.createElement("img");
-    img.src = URL.createObjectURL(blob);
-    $("art").append(img);
+  if (isAndroidTrack(track)) {
+    audio.src = track.streamUrl;
+  } else if (track.blob instanceof Blob) {
+    objectUrl = URL.createObjectURL(track.blob);
+    audio.src = objectUrl;
   } else {
-    $("art").textContent = "♫";
+    toast("File audio tidak tersedia.");
+    return;
+  }
+
+  audio.playbackRate = speeds[speedIndex];
+
+  if ($("title")) {
+    $("title").textContent = track.title || track.name || "Tanpa Judul";
+  }
+
+  if ($("artist")) {
+    $("artist").textContent = track.artist || track.album || "Unknown Artist";
+  }
+
+  setArt(track.cover || null);
+
+  if ($("seek")) $("seek").value = 0;
+  if ($("elapsed")) $("elapsed").textContent = "00:00";
+  if ($("total")) $("total").textContent = "00:00";
+
+  render();
+  updateMediaSession(track);
+
+  if (autoplay) {
+    audio.play().catch(error => {
+      console.warn("Audio belum dapat diputar:", error);
+      toast("Tekan tombol Play untuk memutar audio.");
+    });
   }
 }
 
-/* =========================
-   TAMPILAN DAFTAR LAGU
-   ========================= */
-
-function render() {
-  $("count").textContent = tracks.length + " lagu";
-  $("list").replaceChildren();
-
+function togglePlay() {
   if (!tracks.length) {
-    $("list").innerHTML =
-      '<div class="empty">Belum ada lagu. Tambahkan file atau folder musik.</div>';
+    toast("Belum ada lagu. Tambahkan atau scan audio dahulu.");
     return;
   }
 
-  tracks.forEach((t, i) => {
-    const row = document.createElement("div");
-
-    row.className =
-      "track" + (i === current ? " selected" : "");
-
-    const thumb = document.createElement("div");
-    thumb.className = "thumb";
-
-    if (t.cover) {
-      const img = document.createElement("img");
-      img.src = URL.createObjectURL(t.cover);
-      thumb.append(img);
-    } else {
-      thumb.textContent = "♫";
-    }
-
-    const info = document.createElement("div");
-    info.className = "track-info";
-
-    const name = document.createElement("strong");
-    name.textContent = t.name || "Tanpa judul";
-
-    const small = document.createElement("small");
-
-    if (isAndroidTrack(t)) {
-      small.textContent =
-        (t.artist || "Artis tidak diketahui") +
-        " • " +
-        (t.album || "Album tidak diketahui");
-    } else {
-      small.textContent = t.filename || "Audio lokal";
-    }
-
-    info.append(name, small);
-
-    const play = document.createElement("button");
-
-    play.textContent =
-      i === current && !audio.paused
-        ? "Ⅱ"
-        : "▶";
-
-    play.onclick = e => {
-      e.stopPropagation();
-
-      if (i === current) {
-        togglePlay();
-      } else {
-        loadTrack(i, true);
-      }
-    };
-
-    const del = document.createElement("button");
-    del.textContent = "✕";
-    del.title = "Hapus lagu";
-
-    del.onclick = async e => {
-      e.stopPropagation();
-
-      const wasCurrent = i === current;
-
-      if (wasCurrent) {
-        stopAudio();
-      }
-
-      if (isAndroidTrack(t)) {
-        androidTracks = androidTracks.filter(
-          x => x.androidUri !== t.androidUri
-        );
-      } else {
-        await store("readwrite", s => s.delete(t.id));
-
-        savedTracks = await getAll();
-      }
-
-      if (wasCurrent) {
-        current = -1;
-      }
-
-      mergeTracks();
-
-      toast("Lagu dihapus dari daftar");
-    };
-
-    row.append(thumb, info, play, del);
-
-    row.onclick = () => {
-      loadTrack(i, true);
-    };
-
-    $("list").append(row);
-  });
-}
-
-/* =========================
-   TAMBAH LAGU MANUAL
-   ========================= */
-
-async function addFiles(files) {
-  const valid = [...files].filter(f =>
-    (f.type && f.type.startsWith("audio/")) ||
-    /\.(mp3|m4a|ogg|wav|aac|flac|opus|wma)$/i.test(f.name)
-  );
-
-  if (!valid.length) {
-    toast("Tidak ditemukan file audio yang didukung");
-    return;
-  }
-
-  try {
-    for (const f of valid) {
-      await saveTrack(f);
-    }
-
-    savedTracks = await getAll();
-    mergeTracks();
-
-    toast(valid.length + " lagu ditambahkan");
-
-  } catch (error) {
-    console.error(error);
-    toast("Gagal menyimpan lagu");
-  }
-}
-
-$("files").addEventListener("change", e => {
-  addFiles(e.target.files);
-  e.target.value = "";
-});
-
-$("folder").addEventListener("change", e => {
-  addFiles(e.target.files);
-  e.target.value = "";
-});
-
-/* =========================
-   PUTAR / JEDA
-   ========================= */
-
-async function togglePlay() {
   if (current < 0) {
-    if (tracks.length) {
-      await loadTrack(0);
-    } else {
-      return toast("Tambahkan lagu terlebih dahulu");
-    }
+    loadTrack(0, true);
+    return;
   }
 
   if (audio.paused) {
-    try {
-      await audio.play();
-    } catch (error) {
-      console.error(error);
-      toast("Browser tidak dapat memulai audio");
+    if (!audio.src) {
+      loadTrack(current, true);
+    } else {
+      audio.play().catch(error => {
+        console.warn(error);
+        toast("Audio tidak dapat diputar.");
+      });
     }
   } else {
     audio.pause();
   }
 }
 
-/* =========================
-   LAGU BERIKUT / SEBELUMNYA
-   ========================= */
+function stopCurrentTrack() {
+  if (!audio) return;
+
+  audio.pause();
+
+  try {
+    audio.currentTime = 0;
+  } catch (error) {
+    console.warn(error);
+  }
+
+  if ($("seek")) $("seek").value = 0;
+  if ($("elapsed")) $("elapsed").textContent = "00:00";
+  if ($("play")) $("play").textContent = "▶";
+
+  render();
+}
 
 function next() {
   if (!tracks.length) return;
 
-  let n;
+  let index;
 
   if (shuffle && tracks.length > 1) {
     do {
-      n = Math.floor(Math.random() * tracks.length);
-    } while (n === current);
+      index = Math.floor(Math.random() * tracks.length);
+    } while (index === current);
   } else {
-    n = (current + 1) % tracks.length;
+    index = (current + 1) % tracks.length;
   }
 
-  loadTrack(n, true);
+  loadTrack(index, true);
 }
 
 function prev() {
@@ -571,462 +427,634 @@ function prev() {
     return;
   }
 
-  loadTrack(
-    (current - 1 + tracks.length) % tracks.length,
-    true
+  const index = current <= 0
+    ? tracks.length - 1
+    : current - 1;
+
+  loadTrack(index, true);
+}
+
+/* =====================================================
+   TAMPILAN PLAYLIST
+   ===================================================== */
+
+function render() {
+  const list = $("list");
+
+  if (!list) return;
+
+  list.replaceChildren();
+
+  if (!tracks.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "Belum ada lagu. Tambahkan audio atau tekan Scan Audio.";
+    list.appendChild(empty);
+    return;
+  }
+
+  tracks.forEach((track, index) => {
+    const item = document.createElement("div");
+    item.className = "track";
+
+    if (index === current) {
+      item.classList.add("active");
+    }
+
+    const thumb = document.createElement("div");
+    thumb.className = "thumb";
+
+    if (track.cover instanceof Blob) {
+      const image = document.createElement("img");
+      image.src = URL.createObjectURL(track.cover);
+      image.alt = "Cover";
+      thumb.appendChild(image);
+    } else {
+      thumb.textContent = "♫";
+    }
+
+    const info = document.createElement("div");
+    info.className = "track-info";
+
+    const name = document.createElement("strong");
+    name.textContent = track.title || track.name || "Tanpa Judul";
+
+    const artist = document.createElement("small");
+    artist.textContent = track.artist || "Unknown Artist";
+
+    info.append(name, artist);
+
+    const playButton = document.createElement("button");
+    playButton.type = "button";
+    playButton.className = "track-play";
+    playButton.textContent = index === current && !audio.paused ? "Ⅱ" : "▶";
+    playButton.title = "Putar lagu";
+
+    playButton.addEventListener("click", () => {
+      if (index === current) {
+        togglePlay();
+      } else {
+        loadTrack(index, true);
+      }
+    });
+
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "track-delete";
+    deleteButton.textContent = "×";
+    deleteButton.title = "Hapus lagu";
+
+    deleteButton.addEventListener("click", event => {
+      event.stopPropagation();
+      deleteTrack(index);
+    });
+
+    item.append(thumb, info, playButton, deleteButton);
+
+    item.addEventListener("dblclick", () => {
+      loadTrack(index, true);
+    });
+
+    list.appendChild(item);
+  });
+}
+
+/* =====================================================
+   TAMBAH AUDIO MANUAL
+   ===================================================== */
+
+function isAudioFile(file) {
+  return Boolean(
+    file &&
+    (
+      file.type.startsWith("audio/") ||
+      /\.(mp3|m4a|aac|wav|ogg|flac|opus|wma|webm)$/i.test(file.name)
+    )
   );
 }
 
-$("play").onclick = togglePlay;
-$("next").onclick = next;
-$("prev").onclick = prev;
+async function addFiles(fileList) {
+  const files = Array.from(fileList || []);
+  const audioFiles = files.filter(isAudioFile);
 
-/* =========================
-   ACAK DAN ULANG
-   ========================= */
-
-$("shuffle").onclick = () => {
-  shuffle = !shuffle;
-
-  $("shuffle").classList.toggle("active", shuffle);
-
-  toast(shuffle ? "Acak aktif" : "Acak nonaktif");
-};
-
-$("repeat").onclick = () => {
-  repeat = !repeat;
-
-  $("repeat").classList.toggle("active", repeat);
-
-  toast(repeat ? "Ulang lagu aktif" : "Ulang lagu nonaktif");
-};
-
-/* =========================
-   KECEPATAN
-   ========================= */
-
-$("speed").onclick = () => {
-  speedIndex = (speedIndex + 1) % speeds.length;
-
-  audio.playbackRate = speeds[speedIndex];
-
-  $("speed").textContent =
-    "Kecepatan " + speeds[speedIndex] + "×";
-};
-
-/* =========================
-   VOLUME DAN SEEK
-   ========================= */
-
-$("volume").oninput = e => {
-  audio.volume = Number(e.target.value);
-};
-
-$("seek").oninput = e => {
-  if (Number.isFinite(audio.duration)) {
-    audio.currentTime =
-      (Number(e.target.value) / 1000) * audio.duration;
+  if (!audioFiles.length) {
+    toast("Tidak ada file audio yang dipilih.");
+    return;
   }
-};
 
-audio.ontimeupdate = () => {
-  if (Number.isFinite(audio.duration)) {
-    $("seek").value =
-      audio.currentTime / audio.duration * 1000;
+  let added = 0;
 
-    $("elapsed").textContent = fmt(audio.currentTime);
-    $("total").textContent = fmt(audio.duration);
+  for (const file of audioFiles) {
+    try {
+      const track = {
+        title: file.name.replace(/\.[^/.]+$/, ""),
+        artist: "Audio Lokal",
+        album: "",
+        duration: 0,
+        blob: file,
+        cover: null,
+        type: "local"
+      };
+
+      await saveTrack(track);
+      savedTracks.push(track);
+      added++;
+    } catch (error) {
+      console.error("Gagal menyimpan audio:", error);
+    }
   }
-};
 
-audio.onloadedmetadata = () => {
-  $("total").textContent = fmt(audio.duration);
-};
+  mergeTracks();
 
-/* =========================
-   STATUS PEMUTAR
-   ========================= */
+  toast(added + " audio berhasil ditambahkan.");
 
-audio.onplay = () => {
-  $("play").textContent = "Ⅱ";
-
-  render();
-
-  if (audioCtx && audioCtx.state === "suspended") {
-    audioCtx.resume();
+  if (current < 0 && tracks.length) {
+    loadTrack(0, false);
   }
-};
+}
 
-audio.onpause = () => {
-  $("play").textContent = "▶";
-  render();
-};
+$("files")?.addEventListener("change", event => {
+  addFiles(event.target.files);
+  event.target.value = "";
+});
 
-audio.onended = () => {
-  if (repeat) {
-    audio.currentTime = 0;
-    audio.play();
-  } else if (shuffle || current < tracks.length - 1) {
-    next();
+$("folder")?.addEventListener("change", event => {
+  addFiles(event.target.files);
+  event.target.value = "";
+});
+
+/* =====================================================
+   HAPUS LAGU
+   ===================================================== */
+
+async function deleteTrack(index) {
+  const track = tracks[index];
+
+  if (!track) return;
+
+  if (isAndroidTrack(track)) {
+    androidTracks = androidTracks.filter(item =>
+      item.androidUri !== track.androidUri
+    );
   } else {
-    $("play").textContent = "▶";
+    try {
+      store("readwrite").delete(track.id);
+    } catch (error) {
+      console.error(error);
+    }
+
+    savedTracks = savedTracks.filter(item => item.id !== track.id);
   }
-};
 
-audio.onerror = () => {
-  console.error("Audio error:", audio.error);
+  if (index === current) {
+    stopAudio();
+    current = -1;
+  } else if (index < current) {
+    current--;
+  }
 
-  toast("Lagu tidak dapat dibuka atau format tidak didukung");
-};
+  mergeTracks();
 
-/* =========================
-   HAPUS SELURUH KOLEKSI
-   ========================= */
+  if (current < 0 && tracks.length) {
+    current = 0;
+    loadTrack(0, false);
+  }
 
-async function deleteAll() {
-  await store("readwrite", s => s.clear());
+  toast("Lagu dihapus.");
+}
+
+$("clear")?.addEventListener("click", async () => {
+  if (!tracks.length) {
+    toast("Playlist sudah kosong.");
+    return;
+  }
+
+  const confirmed = confirm("Hapus semua lagu dari playlist?");
+
+  if (!confirmed) return;
+
+  stopAudio();
+
+  try {
+    await clearDatabase();
+  } catch (error) {
+    console.error(error);
+  }
 
   savedTracks = [];
   androidTracks = [];
   tracks = [];
   current = -1;
 
-  stopAudio();
+  render();
+  toast("Semua lagu telah dihapus.");
+});
+
+/* =====================================================
+   TOMBOL PEMUTAR
+   ===================================================== */
+
+$("play")?.addEventListener("click", togglePlay);
+$("stop")?.addEventListener("click", stopCurrentTrack);
+$("next")?.addEventListener("click", next);
+$("prev")?.addEventListener("click", prev);
+
+$("shuffle")?.addEventListener("click", () => {
+  shuffle = !shuffle;
+  $("shuffle").classList.toggle("active", shuffle);
+  toast(shuffle ? "Shuffle aktif" : "Shuffle nonaktif");
+});
+
+$("repeat")?.addEventListener("click", () => {
+  repeat = !repeat;
+  $("repeat").classList.toggle("active", repeat);
+  toast(repeat ? "Repeat aktif" : "Repeat nonaktif");
+});
+
+$("speed")?.addEventListener("click", () => {
+  speedIndex = (speedIndex + 1) % speeds.length;
+  audio.playbackRate = speeds[speedIndex];
+
+  $("speed").textContent = speeds[speedIndex] + "x";
+});
+
+$("volume")?.addEventListener("input", event => {
+  audio.volume = Number(event.target.value);
+});
+
+$("volumeBtn")?.addEventListener("click", () => {
+  const volume = $("volume");
+
+  if (volume) {
+    volume.focus();
+    volume.click();
+  }
+});
+
+$("seek")?.addEventListener("input", event => {
+  if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+
+  audio.currentTime =
+    (Number(event.target.value) / 1000) * audio.duration;
+});
+
+/* =====================================================
+   EVENT AUDIO
+   ===================================================== */
+
+audio?.addEventListener("timeupdate", () => {
+  if (!audio.duration || !Number.isFinite(audio.duration)) return;
+
+  if ($("seek")) {
+    $("seek").value = (audio.currentTime / audio.duration) * 1000;
+  }
+
+  if ($("elapsed")) {
+    $("elapsed").textContent = fmt(audio.currentTime);
+  }
+
+  if ($("total")) {
+    $("total").textContent = fmt(audio.duration);
+  }
+});
+
+audio?.addEventListener("loadedmetadata", () => {
+  if ($("total")) {
+    $("total").textContent = fmt(audio.duration);
+  }
+});
+
+audio?.addEventListener("play", () => {
+  if ($("play")) $("play").textContent = "Ⅱ";
+
   render();
 
-  toast("Semua lagu dihapus dari koleksi");
-}
-
-$("clear").onclick = () => {
-  if (
-    confirm(
-      "Hapus seluruh lagu tersimpan dan daftar hasil scan dari aplikasi ini?"
-    )
-  ) {
-    deleteAll();
+  if (audioCtx && audioCtx.state === "suspended") {
+    audioCtx.resume().catch(console.warn);
   }
-};
+});
 
-/* =========================
-   GANTI SAMPUL
-   ========================= */
+audio?.addEventListener("pause", () => {
+  if ($("play")) $("play").textContent = "▶";
+  render();
+});
 
-$("editCover").onclick = () => {
-  if (current < 0) {
-    return toast("Pilih lagu terlebih dahulu");
+audio?.addEventListener("ended", () => {
+  if (repeat) {
+    audio.currentTime = 0;
+    audio.play().catch(console.warn);
+  } else if (shuffle || current < tracks.length - 1) {
+    next();
+  }
+});
+
+audio?.addEventListener("error", () => {
+  if (audio.src) {
+    toast("Audio gagal diputar atau file tidak dapat diakses.");
+  }
+});
+
+/* =====================================================
+   EDIT COVER
+   ===================================================== */
+
+$("editCover")?.addEventListener("click", () => {
+  if (current < 0 || !tracks[current]) {
+    toast("Pilih lagu terlebih dahulu.");
+    return;
   }
 
   if (isAndroidTrack(tracks[current])) {
-    return toast("Sampul lagu hasil scan belum bisa diedit");
+    toast("Cover lagu hasil scan tidak dapat diedit di sini.");
+    return;
   }
 
-  $("coverFile").click();
-};
+  $("coverFile")?.click();
+});
 
-$("coverFile").onchange = async e => {
-  const file = e.target.files[0];
+$("coverFile")?.addEventListener("change", async event => {
+  const file = event.target.files?.[0];
 
   if (!file || current < 0) return;
 
-  const rec = tracks[current];
+  const track = tracks[current];
 
-  if (isAndroidTrack(rec)) return;
+  if (isAndroidTrack(track)) return;
 
-  rec.cover = file;
-
-  await updateRecord(rec);
-
-  savedTracks = await getAll();
-  mergeTracks();
-
-  setArt(file);
-
-  toast("Sampul lagu diperbarui");
-
-  e.target.value = "";
-};
-
-/* =========================
-   EQUALIZER WEB AUDIO API
-   ========================= */
-
-function setupAudioGraph() {
-  if (audioCtx) return;
-
-  const AC =
-    window.AudioContext ||
-    window.webkitAudioContext;
-
-  if (!AC) {
-    toast("Equalizer tidak didukung browser ini");
-    return;
-  }
+  track.cover = file;
 
   try {
-    audioCtx = new AC();
+    await updateRecord(track);
+
+    savedTracks = savedTracks.map(item =>
+      item.id === track.id ? track : item
+    );
+
+    setArt(file);
+    render();
+    toast("Cover berhasil diperbarui.");
+  } catch (error) {
+    console.error(error);
+    toast("Gagal menyimpan cover.");
+  }
+
+  event.target.value = "";
+});
+
+/* =====================================================
+   EQUALIZER
+   ===================================================== */
+
+function setupAudioGraph() {
+  if (audioCtx || !audio) return;
+
+  try {
+    const AudioContextClass =
+      window.AudioContext || window.webkitAudioContext;
+
+    if (!AudioContextClass) {
+      toast("Equalizer tidak didukung perangkat ini.");
+      return;
+    }
+
+    audioCtx = new AudioContextClass();
 
     source = audioCtx.createMediaElementSource(audio);
 
-    const defs = [
-      ["lowshelf", 60],
-      ["peaking", 230],
-      ["peaking", 910],
-      ["peaking", 3600],
-      ["highshelf", 14000]
+    const types = [
+      "lowshelf",
+      "peaking",
+      "peaking",
+      "peaking",
+      "highshelf"
     ];
 
-    let prev = source;
+    filters = EQ_FREQUENCIES.map((frequency, index) => {
+      const filter = audioCtx.createBiquadFilter();
 
-    defs.forEach(([type, freq]) => {
-      const f = audioCtx.createBiquadFilter();
+      filter.type = types[index];
+      filter.frequency.value = frequency;
+      filter.Q.value = index === 0 || index === 4 ? 0.7 : 1;
+      filter.gain.value = 0;
 
-      f.type = type;
-      f.frequency.value = freq;
-      f.Q.value = 0.8;
-      f.gain.value = 0;
-
-      prev.connect(f);
-      prev = f;
-
-      filters.push(f);
+      return filter;
     });
 
-    prev.connect(audioCtx.destination);
+    source.connect(filters[0]);
 
+    for (let i = 0; i < filters.length - 1; i++) {
+      filters[i].connect(filters[i + 1]);
+    }
+
+    filters[filters.length - 1].connect(audioCtx.destination);
+
+    applyEqualizer();
   } catch (error) {
-    console.warn(error);
-    toast("Equalizer gagal diinisialisasi");
+    console.error("Equalizer gagal dibuat:", error);
+    toast("Equalizer tidak dapat diaktifkan.");
   }
 }
 
-$("eq").querySelectorAll("input").forEach(input => {
-  input.oninput = () => {
+function applyEqualizer() {
+  const sliders = $("eq")?.querySelectorAll("input[data-band]");
+
+  if (!sliders) return;
+
+  sliders.forEach(slider => {
+    const index = Number(slider.dataset.band);
+    const filter = filters[index];
+
+    if (!filter) return;
+
+    const value = Number(slider.value) || 0;
+
+    filter.gain.value = eqEnabled ? value : 0;
+  });
+}
+
+$("eq")?.querySelectorAll("input[data-band]").forEach(slider => {
+  slider.addEventListener("input", () => {
     setupAudioGraph();
-
-    const f = filters[Number(input.dataset.band)];
-
-    if (f) {
-      f.gain.value =
-        eqEnabled ? Number(input.value) : 0;
-    }
-  };
+    applyEqualizer();
+  });
 });
 
-$("eqToggle").onclick = () => {
-  eqEnabled = !eqEnabled;
+const eqToggle = $("eqToggle");
 
-  $("eqToggle").textContent =
-    eqEnabled ? "Aktif" : "Nonaktif";
+if (eqToggle) {
+  eqEnabled = eqToggle.checked;
 
-  $("eqToggle").classList.toggle("active", eqEnabled);
+  eqToggle.addEventListener("change", () => {
+    eqEnabled = eqToggle.checked;
+    setupAudioGraph();
+    applyEqualizer();
 
-  filters.forEach((f, i) => {
-    f.gain.value = eqEnabled
-      ? Number($("eq").querySelectorAll("input")[i].value)
-      : 0;
+    toast(eqEnabled ? "Equalizer aktif" : "Equalizer nonaktif");
   });
-};
-
-$("eqReset").onclick = () => {
-  $("eq").querySelectorAll("input").forEach(i => {
-    i.value = 0;
-  });
-
-  filters.forEach(f => {
-    f.gain.value = 0;
-  });
-
-  toast("Equalizer direset");
-};
-
-$("volumeBtn").onclick = () => {
-  $("volume").focus();
-};
-
-/* =========================
-   MEDIA SESSION
-   ========================= */
-
-function setMedia() {
-  if (!("mediaSession" in navigator) || current < 0) {
-    return;
-  }
-
-  const t = tracks[current];
-
-  try {
-    navigator.mediaSession.metadata =
-      new MediaMetadata({
-        title: t.name || "Darussalam Music",
-        artist: t.artist || "Darussalam Music",
-        album: t.album || "Koleksi pribadi"
-      });
-
-    navigator.mediaSession.setActionHandler(
-      "play",
-      () => audio.play()
-    );
-
-    navigator.mediaSession.setActionHandler(
-      "pause",
-      () => audio.pause()
-    );
-
-    navigator.mediaSession.setActionHandler(
-      "previoustrack",
-      prev
-    );
-
-    navigator.mediaSession.setActionHandler(
-      "nexttrack",
-      next
-    );
-
-    navigator.mediaSession.setActionHandler(
-      "seekto",
-      d => {
-        if (Number.isFinite(d.seekTime)) {
-          audio.currentTime = d.seekTime;
-        }
-      }
-    );
-
-  } catch (error) {
-    console.debug(error);
-  }
 }
 
-/* =========================
-   SCAN OTOMATIS ANDROID
-   ========================= */
+$("eqReset")?.addEventListener("click", () => {
+  $("eq")?.querySelectorAll("input[data-band]").forEach(slider => {
+    slider.value = 0;
+  });
+
+  applyEqualizer();
+  toast("Equalizer direset.");
+});
+
+/* =====================================================
+   SCAN AUDIO ANDROID
+   ===================================================== */
 
 function startAndroidScan() {
   try {
-    let bridge = null;
-
-    if (
-      window.AndroidAudio &&
-      typeof window.AndroidAudio.scanAudio === "function"
-    ) {
-      bridge = window.AndroidAudio;
-    } else if (
-      window.AndroidAudioBridge &&
-      typeof window.AndroidAudioBridge.scanAudio === "function"
-    ) {
-      bridge = window.AndroidAudioBridge;
+    if (window.AndroidAudio &&
+        typeof window.AndroidAudio.scanAudio === "function") {
+      window.AndroidAudio.scanAudio();
+      toast("Sedang memindai audio...");
+      return;
     }
 
-    if (bridge) {
-      toast("Memindai musik di penyimpanan perangkat...");
-      bridge.scanAudio();
-    } else {
-      console.log(
-        "Android Audio Bridge tidak tersedia. Mode browser biasa."
-      );
+    if (window.AndroidAudioBridge &&
+        typeof window.AndroidAudioBridge.scanAudio === "function") {
+      window.AndroidAudioBridge.scanAudio();
+      toast("Sedang memindai audio...");
+      return;
     }
 
+    toast("Fitur scan Android belum tersedia di aplikasi ini.");
   } catch (error) {
-    console.error("Gagal memulai scan Android:", error);
-    toast("Gagal memulai pemindaian musik");
+    console.error("Scan audio gagal:", error);
+    toast("Gagal memulai scan audio.");
   }
 }
 
-/* =========================
-   MULAI APLIKASI
-   ========================= */
+$("scanAudio")?.addEventListener("click", startAndroidScan);
 
-(async function init() {
+/* =====================================================
+   TAMPIL / SEMBUNYIKAN PLAYLIST
+   ===================================================== */
+
+$("playlistToggle")?.addEventListener("click", () => {
+  const panel = $("playlistPanel");
+  const button = $("playlistToggle");
+
+  if (!panel || !button) return;
+
+  const isHidden = panel.classList.toggle("hidden");
+
+  button.textContent = isHidden ? "Playlist ▼" : "Playlist ▲";
+
+  if (!isHidden) {
+    panel.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest"
+    });
+  }
+});
+
+/* =====================================================
+   MEDIA SESSION ANDROID
+   ===================================================== */
+
+function updateMediaSession(track) {
+  if (!("mediaSession" in navigator)) return;
+
+  if (!track) {
+    navigator.mediaSession.metadata = null;
+    return;
+  }
+
   try {
-    db = await openDB();
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || "Darussalam Music",
+      artist: track.artist || "Unknown Artist",
+      album: track.album || "Darussalam Music"
+    });
+  } catch (error) {
+    console.warn("MediaSession metadata:", error);
+  }
+}
+
+if ("mediaSession" in navigator) {
+  try {
+    navigator.mediaSession.setActionHandler("play", () => {
+      togglePlay();
+    });
+
+    navigator.mediaSession.setActionHandler("pause", () => {
+      audio.pause();
+    });
+
+    navigator.mediaSession.setActionHandler("previoustrack", prev);
+    navigator.mediaSession.setActionHandler("nexttrack", next);
+    navigator.mediaSession.setActionHandler("stop", stopCurrentTrack);
+  } catch (error) {
+    console.warn("MediaSession action:", error);
+  }
+}
+
+/* =====================================================
+   INISIALISASI APLIKASI
+   ===================================================== */
+
+async function init() {
+  try {
+    if (audio) {
+      audio.volume = $("volume")
+        ? Number($("volume").value)
+        : 1;
+    }
+
+    if ($("art")) {
+      $("art").src = defaultCover();
+    }
+
+    if ($("speed")) {
+      $("speed").textContent = speeds[speedIndex] + "x";
+    }
+
+    if (eqToggle) {
+      eqEnabled = eqToggle.checked;
+    }
+
+    await openDB();
 
     savedTracks = await getAll();
 
     mergeTracks();
 
     if (tracks.length) {
-      await loadTrack(0, false);
+      loadTrack(0, false);
     }
 
-    // Scan otomatis setelah aplikasi siap.
-    startAndroidScan();
+    // Scan otomatis ketika aplikasi dibuka.
+    setTimeout(() => {
+      startAndroidScan();
+    }, 700);
 
+    toast("Darussalam Music siap digunakan.");
   } catch (error) {
-    console.error(error);
-
-    toast(
-      "Penyimpanan lokal tidak tersedia; coba browser lain"
-    );
+    console.error("Inisialisasi gagal:", error);
+    toast("Gagal membuka penyimpanan audio.");
   }
-})();
+}
 
-/* =========================
+/* =====================================================
    SERVICE WORKER
-   ========================= */
+   ===================================================== */
 
-if (
-  "serviceWorker" in navigator &&
-  location.protocol !== "file:"
-) {
+if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker
-      .register("./sw.js")
-      .catch(console.error);
+    navigator.serviceWorker.register("./service-worker.js")
+      .catch(error => {
+        console.warn("Service Worker tidak aktif:", error);
+      });
   });
 }
 
-// =====================================
-// FITUR TAMBAHAN REDESIGN
-// =====================================
+/* =====================================================
+   JALANKAN APLIKASI
+   ===================================================== */
 
-// Tombol STOP
-document.getElementById("stop")?.addEventListener("click", () => {
-  const audio = document.getElementById("audio");
-  if (!audio) return;
-
-  audio.pause();
-  audio.currentTime = 0;
-
-  const seek = document.getElementById("seek");
-  const elapsed = document.getElementById("elapsed");
-  const play = document.getElementById("play");
-
-  if (seek) seek.value = 0;
-  if (elapsed) elapsed.textContent = "00:00";
-  if (play) play.textContent = "▶";
-
-  audio.dispatchEvent(new Event("timeupdate"));
-});
-
-// Tombol tampil/sembunyikan playlist
-document.getElementById("playlistToggle")?.addEventListener("click", () => {
-  const panel = document.getElementById("playlistPanel");
-  const button = document.getElementById("playlistToggle");
-
-  if (!panel) return;
-
-  panel.classList.toggle("hidden");
-
-  if (panel.classList.contains("hidden")) {
-    button.textContent = "🎶 Tampilkan Playlist";
-  } else {
-    button.textContent = "🎶 Sembunyikan Playlist";
-    panel.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-});
-
-// Tombol SCAN AUDIO
-document.getElementById("scanAudio")?.addEventListener("click", () => {
-  if (typeof startAndroidScan === "function") {
-    startAndroidScan();
-    return;
-  }
-
-  const bridge = window.AndroidAudio || window.AndroidAudioBridge;
-
-  if (bridge && typeof bridge.scanAudio === "function") {
-    bridge.scanAudio();
-  } else {
-    alert("Fitur Scan Audio hanya tersedia di aplikasi Android.");
-  }
-});
-
+init();
